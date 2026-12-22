@@ -269,10 +269,13 @@ class Handler(BaseHTTPRequestHandler):
             if action == "export":
                 if app.location.status != "idle":
                     raise app.location._error()
-                qs = parse_qs(url.query)
+                qs = parse_qs(url.query, keep_blank_values=True)
                 if qs.get("format") == ["epub"]:
-                    from ..export.epub import build_epub
-                    out = build_epub(ws)
+                    from ..export.epub import EPUB_MODES, build_epub
+                    modes = qs.get("mode", ["bilingual"])
+                    if len(modes) != 1 or modes[0] not in EPUB_MODES:
+                        return self._json(400, {"error": "Invalid EPUB mode"})
+                    out = build_epub(ws, mode=modes[0])
                     return self._download(out.read_bytes(), out.name, "application/epub+zip")
                 from ..export.build import build
                 out = build(ws, mobile=qs.get("mobile") == ["1"])

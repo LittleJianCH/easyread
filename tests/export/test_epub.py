@@ -6,6 +6,7 @@ import os
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
@@ -269,6 +270,51 @@ class EpubExportTest(unittest.TestCase):
         self.assertIn("这篇论文非常实用", paper_note_xhtml)
         self.assertIn("assert 1 &lt; 2", paper_note_xhtml)
 
+    def test_single_language_editions(self):
+        paper = self.ws.load("paper")
+        paper["blocks"].extend([
+            {"id": "only", "type": "para", "zh": "只有译文"},
+            {"id": "alg", "type": "para", "role": "algorithm", "zh": "返回结果", "en": "Return result"},
+            {"id": "fig2", "type": "figure", "src": "figures/fig1.png",
+             "image_zh": "图中文字", "image_en": "Image text"},
+        ])
+        write_json_atomic(self.ws.paper_path, paper)
+        paths, ids = set(), set()
+        for mode in ("bilingual", "translation", "original"):
+            with self.subTest(mode=mode):
+                path = build_epub(self.ws, mode=mode)
+                paths.add(path)
+                files = self._assert_valid_epub_archive(path.read_bytes())
+                opf = ET.fromstring(files["OEBPS/content.opf"])
+                ids.add(opf.findtext(".//{*}identifier"))
+                original = mode == "original"
+                self.assertEqual(opf.findtext(".//{*}language"), "en" if original else "zh-CN")
+                for name in ("content.opf", "nav.xhtml", "toc.ncx"):
+                    text = files["OEBPS/" + name].decode()
+                    self.assertIn("Adding Error Bars" if original else "给评测加上误差条", text)
+                    if mode != "bilingual":
+                        self.assertNotIn("给评测加上误差条" if original else "Adding Error Bars", text)
+                    if name != "content.opf":
+                        self.assertIn("1.1 Method Details" if original else "1.1 方法细节", text)
+                        self.assertNotIn("1.1 方法细节" if original else "1.1 Method Details", text)
+                body = "".join(data.decode() for name, data in files.items() if name.startswith("OEBPS/ch-"))
+                for zh, en in [
+                    ("引言", "Introduction"), ("修订译文", "First paragraph original English text"),
+                    ("第一条列表项", "First list item"), ("评测结果对比", "Benchmark comparison"),
+                    ("误差条示意图", "Error bar diagram"), ("图中文字", "Image text"), ("返回结果", "Return result"),
+                ]:
+                    self.assertEqual(zh in body, not original, zh)
+                    self.assertEqual(en in body, mode != "translation", en)
+                self.assertIn("这里要核对公式", body)
+                self.assertIn("只有译文", body)
+                self.assertEqual(body.count("An untranslated English-only paragraph"), 1)
+                self.assertEqual(body.count('class="figure-img"'), 3 if mode == "bilingual" else 2)
+                self.assertEqual(b"RIFF\x00\x00\x00\x00WEBPVP8 fake" in files.values(), not original)
+        self.assertEqual(len(paths), 3)
+        self.assertEqual(len(ids), 3)
+        with self.assertRaises(ValueError):
+            build_epub(self.ws, mode="invalid")
+
     def test_equations_are_offline_images_with_source_fallback(self):
         write_json_atomic(self.ws.paper_path, {"blocks": [
             {"type": "para", "id": "p", "zh": r"比较 $x_i$ 和 \(x_i\)，保留代码 `$x_i$`。"},
@@ -313,6 +359,15 @@ class EpubExportTest(unittest.TestCase):
                     self.assertIn(".epub", disp)
                     body = resp.read()
                 self._assert_valid_epub_archive(body)
+                for mode in ("translation", "original"):
+                    with urllib.request.urlopen(url + "&mode=" + mode, timeout=5) as resp:
+                        files = self._assert_valid_epub_archive(resp.read())
+                        chapter = files["OEBPS/ch-01.xhtml"].decode()
+                        self.assertEqual("First paragraph original English text" in chapter, mode == "original")
+                        self.assertEqual("修订译文" in chapter, mode == "translation")
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    urllib.request.urlopen(url + "&mode=invalid", timeout=5)
+                self.assertEqual(error.exception.code, 400)
             finally:
                 httpd.shutdown()
                 httpd.server_close()

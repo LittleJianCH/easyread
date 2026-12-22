@@ -471,8 +471,12 @@ def _normalize_cite_key(key: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", str(key or "").lower())
 
 
+EPUB_MODES = ("bilingual", "translation", "original")
+
+
 class _EpubBuilder:
-    def __init__(self, ws: Workspace, lang: str | None = None):
+    def __init__(self, ws: Workspace, lang: str | None, mode: str):
+        self.mode = mode
         self.ws = ws
         self.paper = ws.load("paper") or {}
         self.item = ws.load("item") or {}
@@ -481,7 +485,10 @@ class _EpubBuilder:
         self.meta = {**(self.paper.get("meta") or {}), **(self.item.get("meta_override") or {})}
         self.blocks: list[dict] = [b for b in (self.paper.get("blocks") or []) if isinstance(b, dict)]
         self.references: list[dict] = [r for r in (self.paper.get("references") or []) if isinstance(r, dict)]
-        self.book_lang = lang or _detect_lang(self.meta, self.blocks)
+        self.book_lang = lang or ("en" if mode == "original" else _detect_lang(self.meta, self.blocks))
+        zh = str(self.meta.get("title_zh") or "").strip()
+        en = str(self.meta.get("title_en") or "").strip()
+        self.title = ((en or zh) if mode == "original" else (zh or en)) or tr("论文")
 
         self.assets: dict[str | tuple[str, bool], _Asset] = {}
         self.equations: dict[tuple[str, bool], str] = {}
@@ -545,12 +552,17 @@ class _EpubBuilder:
 
     def _text_for(self, key: str, default_zh: str = "", default_en: str = "") -> tuple[str, bool]:
         """返回 (展示译文或原文, 是否仅有原文)。"""
+        if self.mode == "original" and default_en.strip():
+            return default_en, True
         edit = self.edits.get(key)
         if isinstance(edit, dict) and edit.get("zh") is not None:
-            return str(edit["zh"]), False
-        if default_zh:
+            default_zh = str(edit["zh"])
+        if default_zh.strip():
             return str(default_zh), False
         return str(default_en or ""), bool(default_en)
+
+    def _show_original(self, original: str, primary: str) -> bool:
+        return self.mode == "bilingual" and bool(original.strip()) and original.strip() != primary.strip()
 
     def _has_translated_figure(self, b: dict) -> bool:
         t = b.get("translated_image")
@@ -891,6 +903,12 @@ class _EpubBuilder:
             kind = str(n.get("kind") or "note")
             body = str(n.get("body") or "").strip()
             quote = str(n.get("quote") or "").strip()
+            # 单语版保留笔记正文，不把另一侧的划线原句重新附在段末。
+            side = "en" if n.get("side") == "en" else "zh"
+            if (self.mode == "original" and side == "zh") or (self.mode == "translation" and side == "en"):
+                if not body:
+                    continue
+                quote = ""
             nid = str(n.get("id") or "")
             # 纯划线如果已经在正文里标黄，就不必重复列一条空批注；若未命中正文则仍保留在批注栏里
             if kind == "highlight" and not body and nid in matched_hl_ids:
@@ -951,7 +969,7 @@ class _EpubBuilder:
             matched_ids.update(m_zh)
             tag = "p" if wrap_p else "div"
             parts.append(f'<{tag} class="zh">{zh_html}</{tag}>')
-        if en_raw and en_raw.strip() and en_raw.strip() != zh_text.strip():
+        if self._show_original(en_raw, zh_text):
             en_html = self._inline_md(en_raw, current_file)
             en_html, m_en = self._apply_highlights(en_html, self._highlights_for(key, "en"))
             matched_ids.update(m_en)
@@ -967,8 +985,9 @@ class _EpubBuilder:
                 return [val]
             return [r if isinstance(r, list) else [r] for r in val]
 
-        head = _norm_rows(b.get("head"))
-        rows = _norm_rows(b.get("rows"))
+        original = self.mode == "original"
+        head = _norm_rows((original and b.get("head_en")) or b.get("head"))
+        rows = _norm_rows((original and b.get("rows_en")) or b.get("rows"))
         notes: list[str] = []
         end = len(rows)
         if any(len(r) > 1 for r in head) or any(len(r) > 1 for r in rows):
@@ -1024,21 +1043,25 @@ class _EpubBuilder:
     def _render_figure(self, b: dict, current_file: str, matched_ids: set[str]) -> str:
         bid = str(b.get("id") or "")
         media_parts: list[str] = []
-        has_tr = self._has_translated_figure(b)
-        if has_tr:
+        orig_asset = tr_asset = None
+        if self.mode == "original":
+            orig_asset = self._register_image(str(b.get("src") or ""))
+        if not orig_asset and self._has_translated_figure(b):
             tr_asset = self._register_image(str(b["translated_image"]["src"]))
             if tr_asset:
                 media_parts.append(f'<div class="figure-img"><img src="{_esc(tr_asset.href)}" alt="{_esc(tr("译图"))}"/></div>')
-        orig_asset = self._register_image(str(b.get("src") or ""))
+        if self.mode == "bilingual" or not (tr_asset or orig_asset):
+            orig_asset = self._register_image(str(b.get("src") or ""))
         if orig_asset:
-            alt = _plain_text(b.get("caption_zh") or b.get("caption_en") or f"Figure {b.get('num') or ''}")
+            caption, _ = self._text_for(f"{bid}#caption", b.get("caption_zh") or "", b.get("caption_en") or "")
+            alt = _plain_text(caption or f"Figure {b.get('num') or ''}")
             media_parts.append(f'<div class="figure-img"><img src="{_esc(orig_asset.href)}" alt="{_esc(alt)}"/></div>')
         if not media_parts:
             page_n = b.get("page") or "?"
             media_parts.append(f'<div class="figure-missing">{_esc(tr("图见原文第 {n} 页", n=page_n))}</div>')
 
         img_text_html = ""
-        if not has_tr and (b.get("image_zh") or b.get("image_en")):
+        if not tr_asset and (b.get("image_zh") or b.get("image_en")):
             img_inner = self._bilingual_html(f"{bid}#image", str(b.get("image_zh") or ""), str(b.get("image_en") or ""), current_file, matched_ids)
             if img_inner:
                 img_text_html = f'<div class="figure-text"><strong>{_esc(tr("图内文字"))}</strong>{img_inner}</div>'
@@ -1047,10 +1070,17 @@ class _EpubBuilder:
         cap_html = f"<figcaption>{cap_inner}</figcaption>" if cap_inner else ""
         return "<figure>" + "\n".join(media_parts) + img_text_html + cap_html + "</figure>"
 
+    def _reference_title(self, b: dict) -> str:
+        if self.mode == "original":
+            return b.get("en") or "References"
+        return b.get("zh") or b.get("en") or tr("参考文献")
+
     def _render_references(self, b: dict, current_file: str) -> str:
         zh = str(b.get("zh") or "").strip()
         en = str(b.get("en") or "").strip()
-        if not zh and en:
+        if self.mode != "bilingual":
+            heading = f"<h2>{_esc(self._reference_title(b))}</h2>"
+        elif not zh and en:
             heading = f'<h2 xml:lang="en">{_esc(en)}</h2>'
         else:
             heading = f'<h2>{_esc(zh or tr("参考文献"))}' + (f'<span class="en-title" xml:lang="en">{_esc(en or "References")}</span>' if en or not zh else "") + "</h2>"
@@ -1087,19 +1117,19 @@ class _EpubBuilder:
             num_html = f'<span class="sec-num">{_esc(b["num"])}</span>' if b.get("num") else ""
             zh_html = self._inline_md(zh_text, current_file)
             en_raw = str(b.get("en") or "").strip()
-            en_sub = f'<span class="en-title" xml:lang="en">{self._inline_md(en_raw, current_file)}</span>' if (not is_en_only and en_raw and en_raw != zh_text.strip()) else ""
+            en_sub = f'<span class="en-title" xml:lang="en">{self._inline_md(en_raw, current_file)}</span>' if self._show_original(en_raw, zh_text) else ""
             lang_attr = ' xml:lang="en"' if is_en_only else ""
             inner = f"<h{level}{lang_attr}>{num_html}{zh_html}{en_sub}</h{level}>"
 
         elif btype == "para":
             fn_prefix = f'<sup class="fn-mark">{_esc(b["num"])}</sup> ' if role == "footnote" and b.get("num") else ""
             if role in ("listing", "algorithm") and not ("```" in str(b.get("zh") or "") or "```" in str(b.get("en") or "")):
-                zh_text, is_en_only = self._text_for(bid, str(b.get("zh") or ""), str(b.get("en") or ""))
+                zh_text, _ = self._text_for(bid, str(b.get("zh") or ""), str(b.get("en") or ""))
                 parts = []
                 if zh_text:
                     parts.append(f"<pre><code>{_esc(zh_text)}</code></pre>")
                 en_raw = str(b.get("en") or "")
-                if not is_en_only and en_raw and en_raw.strip() != zh_text.strip():
+                if self._show_original(en_raw, zh_text):
                     parts.append(f'<pre class="en" xml:lang="en"><code>{_esc(en_raw)}</code></pre>')
                 inner = "\n".join(parts)
             else:
@@ -1126,7 +1156,9 @@ class _EpubBuilder:
             inner = f'<div class="math-block">{tag_html}{self._math(tex, display=True)}</div>'
 
         elif btype == "code":
-            code_text = str(b.get("code") or b.get("en") or b.get("zh") or "")
+            code_text = b.get("code") or b.get("en") or b.get("zh") or ""
+            if self.mode == "translation" and not b.get("code"):
+                code_text, _ = self._text_for(bid, b.get("zh") or "", b.get("en") or "")
             inner = f"<pre><code>{_esc(code_text)}</code></pre>"
 
         elif btype == "table":
@@ -1149,17 +1181,15 @@ class _EpubBuilder:
 
     def _render_header(self, current_file: str) -> str:
         m = self.meta
-        title_zh = str(m.get("title_zh") or "").strip()
         title_en = str(m.get("title_en") or "").strip()
-        main_title = title_zh or title_en or tr("论文")
         kicker_parts = [str(m.get(k) or "").strip() for k in ("arxiv", "venue", "date") if m.get(k)]
         by_parts = [str(m.get(k) or "").strip() for k in ("authors", "affiliation") if m.get(k)]
 
         parts = ['<header class="paper-head" id="b-head">']
         if kicker_parts:
             parts.append(f'<div class="kicker">{_esc(" · ".join(kicker_parts))}</div>')
-        parts.append(f"<h1>{self._inline_md(main_title, current_file)}</h1>")
-        if title_zh and title_en and title_zh != title_en:
+        parts.append(f"<h1>{self._inline_md(self.title, current_file)}</h1>")
+        if self._show_original(title_en, self.title):
             parts.append(f'<p class="title-en" xml:lang="en">{self._inline_md(title_en, current_file)}</p>')
         if by_parts:
             parts.append(f'<p class="byline">{_esc(" · ".join(by_parts))}</p>')
@@ -1176,7 +1206,7 @@ class _EpubBuilder:
         if self.references and not any(b.get("type") == "references" for b in blocks):
             blocks.append({"id": "__references", "type": "references", "level": 1, "zh": tr("参考文献"), "en": "References"})
 
-        title_main = _plain_text(self.meta.get("title_zh") or self.meta.get("title_en") or tr("论文"))
+        title_main = _plain_text(self.title)
         planned: list[tuple[_Chapter, list[dict]]] = []
         current_chap = _Chapter(filename="ch-00.xhtml", manifest_id="ch-00", title=title_main)
         current_blocks: list[dict] = []
@@ -1206,7 +1236,7 @@ class _EpubBuilder:
             if is_chapter_break and (current_blocks or chap_idx > 0):
                 chap_idx += 1
                 if btype == "references":
-                    chap_title = _plain_text(b.get("zh") or b.get("en") or tr("参考文献"))
+                    chap_title = _plain_text(self._reference_title(b))
                 else:
                     ht, _ = self._text_for(bid, str(b.get("zh") or ""), str(b.get("en") or ""))
                     num = f"{b['num']} " if b.get("num") else ""
@@ -1235,7 +1265,7 @@ class _EpubBuilder:
                     self.xindex["sec"][str(b["num"])] = bid
                 lvl = 1 if (btype == "references" or int(b.get("level") or 1) <= 1) else 2
                 if btype == "references":
-                    label = _plain_text(b.get("zh") or b.get("en") or tr("参考文献"))
+                    label = _plain_text(self._reference_title(b))
                 else:
                     ht, _ = self._text_for(bid, str(b.get("zh") or ""), str(b.get("en") or ""))
                     num = f"{b['num']} " if b.get("num") else ""
@@ -1335,7 +1365,7 @@ class _EpubBuilder:
         if venue:
             meta_lines.append(f"    <dc:publisher>{_esc(venue)}</dc:publisher>")
         title_en = str(self.meta.get("title_en") or "").strip()
-        if title_en and title_en != title:
+        if self.mode == "bilingual" and title_en and title_en != title:
             meta_lines.append(f"    <dc:description>{_esc(title_en)}</dc:description>")
 
         manifest_lines = [
@@ -1397,8 +1427,11 @@ class _EpubBuilder:
             chapters.append(note_chap)
             toc.append(_TocEntry(title=note_title, href="paper-note.xhtml#b-paper-note", level=1))
 
-        title = _plain_text(self.meta.get("title_zh") or self.meta.get("title_en") or tr("论文"))
-        book_id = f"urn:uuid:{uuid.uuid5(uuid.NAMESPACE_URL, f'easyread:{self.ws.id}')}"
+        title = _plain_text(self.title)
+        key = f"easyread:{self.ws.id}"
+        if self.mode != "bilingual":
+            key += f":{self.mode}"
+        book_id = f"urn:uuid:{uuid.uuid5(uuid.NAMESPACE_URL, key)}"
 
         container_xml = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -1460,13 +1493,16 @@ def _find_quote(haystack: str, quote: str, prefix: str = "", suffix: str = "") -
     return best_pos
 
 
-def build_epub(ws: Workspace, out: Path | None = None, lang: str | None = None) -> Path:
+def build_epub(ws: Workspace, out: Path | None = None, lang: str | None = None, *, mode: str = "bilingual") -> Path:
     """将工作区中的论文导出为 EPUB 3.0 文件并返回输出路径。"""
-    builder = _EpubBuilder(ws, lang=lang)
+    if mode not in EPUB_MODES:
+        raise ValueError("Invalid EPUB mode")
+    builder = _EpubBuilder(ws, lang, mode)
     stem = re.sub(
         r'[\\/:*?"<>|]',
         "",
         str(builder.meta.get("short_zh") or builder.meta.get("title_zh") or builder.meta.get("title_en") or ws.id),
     ).strip() or ws.id
-    target = out or (ws.root / f"{stem}.epub")
+    suffix = "" if mode == "bilingual" else f"-{mode}"
+    target = out or (ws.root / f"{stem}{suffix}.epub")
     return builder.build(target)

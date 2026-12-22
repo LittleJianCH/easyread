@@ -291,7 +291,7 @@
     if (x) {
       if (x.dataset.x === "keys") PR.openSettings("keys");
       else if (x.dataset.x === "md") PR.openExport();
-      else if (x.dataset.x === "epub") { PR.toast(PR.t("正在打包…")); location.href = "/api/p/" + PR.pid + "/export?format=epub"; }
+      else if (x.dataset.x === "epub") PR.exportEpub(PR.pid, x);
       else PR.download(x.dataset.x);
     }
   });

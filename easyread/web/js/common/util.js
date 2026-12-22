@@ -324,4 +324,16 @@ window.PR = window.PR || {};
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && PR.$("#ctxmenu.open")) { e.preventDefault(); PR.closeMenu(); }
   });
+
+  PR.exportEpub = function (id, anchor) {
+    const download = (mode) => {
+      PR.toast(PR.t("正在打包…"));
+      location.href = "/api/p/" + encodeURIComponent(id) + "/export?format=epub&mode=" + mode;
+    };
+    PR.menu(anchor, [
+      { label: PR.t("仅译文"), fn: () => download("translation") },
+      { label: PR.t("仅原文"), fn: () => download("original") },
+      { label: PR.t("双语对照"), fn: () => download("bilingual") },
+    ]);
+  };
 })(window.PR);
